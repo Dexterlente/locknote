@@ -138,6 +138,11 @@ struct Authenticated {
     keyring_warning: Option<String>,
 }
 
+struct PassphraseLookup {
+    result: Receiver<Result<Option<Zeroizing<String>>>>,
+    requested: bool,
+}
+
 struct Locknote {
     path: Result<PathBuf>,
     logo: egui::TextureHandle,
@@ -147,6 +152,8 @@ struct Locknote {
     auth: Option<Receiver<Result<Authenticated>>>,
     auth_error: Option<String>,
     remember_passphrase: bool,
+    autofill_attempted: bool,
+    passphrase_lookup: Option<PassphraseLookup>,
     keyring_warning: Option<String>,
     locked_action: Option<Receiver<Result<Option<String>>>>,
     locked_notice: Option<(String, bool)>,
@@ -186,6 +193,8 @@ impl Locknote {
             auth: None,
             auth_error: None,
             remember_passphrase: false,
+            autofill_attempted: false,
+            passphrase_lookup: None,
             keyring_warning: None,
             locked_action: None,
             locked_notice: None,
@@ -227,6 +236,7 @@ impl Locknote {
         let restoring = self.restoring;
         let source = PathBuf::from(&self.file_path);
         let password = self.password.take();
+        self.passphrase_lookup = None;
         let remember = std::mem::take(&mut self.remember_passphrase);
         self.confirmation.clear();
         self.locked_notice = None;
@@ -265,35 +275,53 @@ impl Locknote {
         }
     }
 
-    fn unlock_with_saved_passphrase(&mut self, ctx: &egui::Context) {
-        if self.lock_screen_busy() {
+    fn fill_saved_passphrase(&mut self, ctx: &egui::Context, requested: bool) {
+        if self.lock_screen_busy() || self.passphrase_lookup.is_some() {
             return;
         }
         let Ok(path) = &self.path else { return };
         let path = path.clone();
-        self.auth_error = None;
-        self.locked_notice = None;
-        self.password.clear();
-        self.remember_passphrase = false;
-        clear_gui_secrets(ctx);
+        self.autofill_attempted = true;
         match worker(ctx, move || {
             let entry = keyring_entry(locknote::vault_id(&path)?)?;
-            let password = match entry.get_password() {
-                Ok(password) => Zeroizing::new(password),
-                Err(keyring::Error::NoEntry) => {
-                    return Err(anyhow!("There is no saved passphrase for this vault."));
-                }
-                Err(error) => return Err(error).context("Could not read the system keyring"),
-            };
-            let (vault, notes) = Vault::open(&path, &password)?;
-            Ok(Authenticated {
-                session: Session::new(vault, notes),
-                keyring_warning: None,
-            })
+            match entry.get_password() {
+                Ok(password) => Ok(Some(Zeroizing::new(password))),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(error).context("Could not read the system keyring"),
+            }
         }) {
-            Ok(receiver) => self.auth = Some(receiver),
-            Err(error) => self.auth_error = Some(error.to_string()),
+            Ok(result) => self.passphrase_lookup = Some(PassphraseLookup { result, requested }),
+            Err(error) if requested => self.auth_error = Some(error.to_string()),
+            Err(_) => {}
         }
+    }
+
+    fn finish_passphrase_fill(&mut self, ctx: &egui::Context) {
+        let Some(lookup) = &self.passphrase_lookup else {
+            return;
+        };
+        let Some(result) = completed(&lookup.result) else {
+            return;
+        };
+        let requested = lookup.requested;
+        self.passphrase_lookup = None;
+        if !self.password.text.is_empty() {
+            return;
+        }
+
+        match result {
+            Ok(Some(password)) => {
+                self.password.text = password;
+                self.password.visible = false;
+                self.auth_error = None;
+            }
+            Ok(None) if requested => {
+                self.auth_error = Some("There is no saved passphrase for this vault.".into());
+            }
+            Err(error) if requested => self.auth_error = Some(format!("{error:#}")),
+            _ => {}
+        }
+        ctx.request_repaint();
     }
 
     fn start_locked_action(
@@ -341,6 +369,7 @@ impl Locknote {
         self.restoring = false;
         self.selected = None;
         self.password.clear();
+        self.autofill_attempted = false;
         clear_gui_secrets(ctx);
         if finish == Some(Finish::Close) {
             self.allow_close = true;
@@ -435,6 +464,9 @@ impl Locknote {
                     return;
                 };
                 let exists = path.exists();
+                if exists && SYSTEM_KEYRING && !self.autofill_attempted && self.password.text.is_empty() {
+                    self.fill_saved_passphrase(ctx, false);
+                }
                 let title = if exists {
                     "Unlock your notes"
                 } else if self.restoring {
@@ -454,6 +486,10 @@ impl Locknote {
                         );
                     }
                     let password = self.password.show(ui, "Vault passphrase");
+                    if password.changed() {
+                        self.autofill_attempted = true;
+                        self.passphrase_lookup = None;
+                    }
                     let confirm = if !exists && !self.restoring {
                         Some(self.confirmation.show(ui, "Confirm passphrase"))
                     } else {
@@ -484,10 +520,17 @@ impl Locknote {
                     }
                     if exists {
                         if SYSTEM_KEYRING {
-                            if ui.button("Unlock with saved passphrase").clicked() {
-                                self.unlock_with_saved_passphrase(ctx);
+                            if ui.add_enabled(
+                                self.password.text.is_empty() && self.passphrase_lookup.is_none(),
+                                egui::Button::new("Fill saved passphrase"),
+                            ).clicked() {
+                                self.fill_saved_passphrase(ctx, true);
                             }
                             if ui.link("Forget saved passphrase").clicked() {
+                                self.password.clear();
+                                self.passphrase_lookup = None;
+                                self.autofill_attempted = true;
+                                clear_gui_secrets(ctx);
                                 self.start_locked_action(ctx, forget_passphrase);
                             }
                         }
@@ -809,6 +852,7 @@ impl eframe::App for Locknote {
             self.notes_ui(ctx);
         } else {
             self.unlock_ui(ctx, frame);
+            self.finish_passphrase_fill(ctx);
         }
     }
 }
@@ -1008,6 +1052,40 @@ fn open_folder(path: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_passphrase_fills_a_masked_field_without_unlocking() -> Result<()> {
+        let context = egui::Context::default();
+        let mut app = Locknote::new_with_path(Ok(PathBuf::new()), &context, &app_icon());
+        let (sender, result) = mpsc::channel();
+        app.passphrase_lookup = Some(PassphraseLookup {
+            result,
+            requested: false,
+        });
+        app.password.visible = true;
+        sender.send(Ok(Some(Zeroizing::new(
+            "synthetic saved passphrase".into(),
+        ))))?;
+
+        app.finish_passphrase_fill(&context);
+
+        assert_eq!(app.password.text.as_str(), "synthetic saved passphrase");
+        assert!(!app.password.visible);
+        assert!(app.session.is_none());
+        assert!(app.auth.is_none());
+
+        let (sender, result) = mpsc::channel();
+        app.passphrase_lookup = Some(PassphraseLookup {
+            result,
+            requested: false,
+        });
+        app.password.text = Zeroizing::new("manually entered passphrase".into());
+        sender.send(Ok(Some(Zeroizing::new("late saved passphrase".into()))))?;
+
+        app.finish_passphrase_fill(&context);
+        assert_eq!(app.password.text.as_str(), "manually entered passphrase");
+        Ok(())
+    }
 
     #[test]
     fn finishing_an_older_save_keeps_new_edits_pending() -> Result<()> {

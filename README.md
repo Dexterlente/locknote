@@ -32,7 +32,7 @@ The path comes from the operating system's local app data directory, including w
 
 The vault is encrypted before each disk write. Titles, note text, IDs, and timestamps are readable in the app while unlocked. The app keeps them out of its logs and writes no plaintext notes to disk. Clipboard contents, screen captures, swap, and other OS-managed artifacts can still expose data. Someone who copies the encrypted vault can make offline passphrase guesses, so use a long, unique passphrase.
 
-Passphrase fields are masked when they open. Click the eye button to show or hide what you typed. By default you enter the passphrase each time you unlock. Select **Remember passphrase on this device** before unlocking to save it to your operating system's keyring, then choose **Unlock with saved passphrase** next time. Anyone who can use that unlocked keyring can open the vault. Use **Forget saved passphrase** on the lock screen to remove the stored copy. Locknote leaves the passphrase out of the vault, backups, and app settings.
+Passphrase fields are masked when they open. Click the eye button to show or hide the field. Select **Remember passphrase on this device** before unlocking to save it to your operating system's keyring. The lock screen then fills the masked passphrase field automatically when the keyring is available. Click **Unlock** to open the vault or **Fill saved passphrase** to retry filling an empty field. Anyone who can use that unlocked keyring can open the vault. Use **Forget saved passphrase** to remove the stored copy. Locknote leaves the passphrase out of the vault, backups, and app settings.
 
 ## Backup and recovery
 
