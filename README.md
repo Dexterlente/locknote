@@ -32,6 +32,8 @@ The path comes from the operating system's local app data directory, including w
 
 The vault is encrypted before each disk write. Titles, note text, IDs, and timestamps are readable in the app while unlocked. The app keeps them out of its logs and writes no plaintext notes to disk. Clipboard contents, screen captures, swap, and other OS-managed artifacts can still expose data. Someone who copies the encrypted vault can make offline passphrase guesses, so use a long, unique passphrase.
 
+Passphrase fields are masked when they open. Click the eye button to show or hide what you typed. Locknote does not save the passphrase.
+
 ## Backup and recovery
 
 Choose **Settings → Save Backup** and supply the full path to a new `.locknote` file. The app saves pending changes first and copies the resulting encrypted vault. On a fresh installation, choose **Restore an encrypted backup** and enter its path and original passphrase. Restore preserves any existing vault.

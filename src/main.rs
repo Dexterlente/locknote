@@ -132,8 +132,8 @@ impl Session {
 struct Locknote {
     path: Result<PathBuf>,
     session: Option<Session>,
-    password: Zeroizing<String>,
-    confirmation: Zeroizing<String>,
+    password: PassphraseEntry,
+    confirmation: PassphraseEntry,
     auth: Option<Receiver<Result<Session>>>,
     auth_error: Option<String>,
     restoring: bool,
@@ -163,8 +163,8 @@ impl Locknote {
         Self {
             path,
             session: None,
-            password: Zeroizing::default(),
-            confirmation: Zeroizing::default(),
+            password: PassphraseEntry::default(),
+            confirmation: PassphraseEntry::default(),
             auth: None,
             auth_error: None,
             restoring: false,
@@ -185,13 +185,14 @@ impl Locknote {
     fn submit_unlock(&mut self, ctx: &egui::Context, exists: bool) {
         let Ok(path) = &self.path else { return };
         self.auth_error = None;
-        if self.password.is_empty() {
+        if self.password.text.is_empty() {
             self.auth_error = Some("Enter a passphrase.".into());
             return;
         }
         if !exists
             && !self.restoring
-            && (*self.password != *self.confirmation || self.password.chars().count() < 12)
+            && (*self.password.text != *self.confirmation.text
+                || self.password.text.chars().count() < 12)
         {
             self.auth_error =
                 Some("Use at least 12 characters and enter the same passphrase twice.".into());
@@ -200,8 +201,8 @@ impl Locknote {
         let path = path.clone();
         let restoring = self.restoring;
         let source = PathBuf::from(&self.file_path);
-        let password = std::mem::take(&mut self.password);
-        self.confirmation.zeroize();
+        let password = self.password.take();
+        self.confirmation.clear();
         clear_gui_secrets(ctx);
         match worker(ctx, move || {
             let (vault, notes) = if exists {
@@ -224,7 +225,7 @@ impl Locknote {
 
     fn request_finish(&mut self, ctx: &egui::Context, finish: Finish) {
         self.finish = Some(finish);
-        self.password.zeroize();
+        self.password.clear();
         self.search.zeroize();
         self.delete = None;
         self.settings = false;
@@ -241,7 +242,7 @@ impl Locknote {
         self.auth_error = None;
         self.restoring = false;
         self.selected = None;
-        self.password.zeroize();
+        self.password.clear();
         clear_gui_secrets(ctx);
         if finish == Some(Finish::Close) {
             self.allow_close = true;
@@ -342,9 +343,9 @@ impl Locknote {
                                 .desired_width(360.0),
                         );
                     }
-                    let password = ui.add(password_field(&mut self.password, "Vault passphrase"));
+                    let password = self.password.show(ui, "Vault passphrase");
                     let confirm = if !exists && !self.restoring {
-                        Some(ui.add(password_field(&mut self.confirmation, "Confirm passphrase")))
+                        Some(self.confirmation.show(ui, "Confirm passphrase"))
                     } else {
                         None
                     };
@@ -375,8 +376,8 @@ impl Locknote {
                     {
                         self.restoring = !self.restoring;
                         self.auth_error = None;
-                        self.password.zeroize();
-                        self.confirmation.zeroize();
+                        self.password.clear();
+                        self.confirmation.clear();
                         clear_gui_secrets(ctx);
                     }
                 });
@@ -410,9 +411,9 @@ impl Locknote {
                         discard = true;
                     }
                     ui.add_space(10.0);
-                    ui.add(password_field(&mut self.password, "Passphrase to return to notes"));
+                    self.password.show(ui, "Passphrase to return to notes");
                     if ui.button("Return to notes").clicked() {
-                        let password = std::mem::take(&mut self.password);
+                        let password = self.password.take();
                         self.auth_error = session.vault.check_passphrase(&password).err().map(|e| e.to_string());
                         clear_gui_secrets(ctx);
                         if self.auth_error.is_none() {
@@ -667,12 +668,88 @@ fn brand(ui: &mut egui::Ui) {
     ui.label(RichText::new("Locknote").size(24.0).strong().color(ACCENT));
 }
 
-fn password_field<'a>(value: &'a mut String, placeholder: &'a str) -> TextEdit<'a> {
-    TextEdit::singleline(value)
-        .password(true)
-        .char_limit(1024)
-        .hint_text(placeholder)
-        .desired_width(300.0)
+#[derive(Default)]
+struct PassphraseEntry {
+    text: Zeroizing<String>,
+    visible: bool,
+}
+
+impl PassphraseEntry {
+    fn clear(&mut self) {
+        self.text.zeroize();
+        self.visible = false;
+    }
+
+    fn take(&mut self) -> Zeroizing<String> {
+        self.visible = false;
+        std::mem::take(&mut self.text)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, placeholder: &str) -> egui::Response {
+        ui.allocate_ui_with_layout(
+            egui::vec2(346.0, 0.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
+                    let job = egui::text::LayoutJob::simple_singleline(
+                        buffer.as_str().to_owned(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+                let field = TextEdit::singleline(&mut *self.text)
+                    .password(true)
+                    .char_limit(1024)
+                    .hint_text(placeholder)
+                    .desired_width(300.0);
+                // Only change what is painted. Keep password copy and accessibility handling.
+                let response = ui.add(if self.visible {
+                    field.layouter(&mut layouter)
+                } else {
+                    field
+                });
+                let action = if self.visible {
+                    "Hide passphrase"
+                } else {
+                    "Show passphrase"
+                };
+                let toggle = ui.add_sized([28.0, response.rect.height()], egui::Button::new(""));
+                toggle.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), action)
+                });
+                eye_icon(ui, &toggle, self.visible);
+                if toggle.on_hover_text(action).clicked() {
+                    self.visible = !self.visible;
+                }
+                response
+            },
+        )
+        .inner
+    }
+}
+
+fn eye_icon(ui: &egui::Ui, response: &egui::Response, revealed: bool) {
+    let center = response.rect.center();
+    let stroke = ui.style().interact(response).fg_stroke;
+    let left = center - egui::vec2(8.0, 0.0);
+    let right = center + egui::vec2(8.0, 0.0);
+    for offset in [-9.0, 9.0] {
+        ui.painter()
+            .add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [left, center + egui::vec2(0.0, offset), right],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+    }
+    ui.painter().circle_stroke(center, 2.1, stroke);
+    if revealed {
+        ui.painter().line_segment(
+            [center - egui::vec2(7.0, 6.0), center + egui::vec2(7.0, 6.0)],
+            stroke,
+        );
+    }
 }
 
 fn clear_gui_secrets(ctx: &egui::Context) {
