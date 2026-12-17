@@ -32,11 +32,11 @@ The path comes from the operating system's local app data directory, including w
 
 The vault is encrypted before each disk write. Titles, note text, IDs, and timestamps are readable in the app while unlocked. The app keeps them out of its logs and writes no plaintext notes to disk. Clipboard contents, screen captures, swap, and other OS-managed artifacts can still expose data. Someone who copies the encrypted vault can make offline passphrase guesses, so use a long, unique passphrase.
 
-Passphrase fields are masked when they open. Click the eye button to show or hide what you typed. Locknote does not save the passphrase.
+Passphrase fields are masked when they open. Click the eye button to show or hide what you typed. By default you enter the passphrase each time you unlock. Select **Remember passphrase on this device** before unlocking to save it to your operating system's keyring, then choose **Unlock with saved passphrase** next time. Anyone who can use that unlocked keyring can open the vault. Use **Forget saved passphrase** on the lock screen to remove the stored copy. Locknote leaves the passphrase out of the vault, backups, and app settings.
 
 ## Backup and recovery
 
-Choose **Settings → Save Backup** and supply the full path to a new `.locknote` file. The app saves pending changes first and copies the resulting encrypted vault. On a fresh installation, choose **Restore an encrypted backup** and enter its path and original passphrase. Restore preserves any existing vault.
+Choose **Save Backup…** on the lock screen and select a folder. Locknote copies the last saved encrypted vault to a new `.locknote` file in that folder. To include edits from the open editor, choose **Settings → Save Backup** and supply the full path to a new `.locknote` file. Locknote saves pending changes before copying the vault. On a fresh installation, choose **Restore an encrypted backup** and enter its path and original passphrase. Restore preserves any existing vault. A remembered passphrase is specific to the original computer's keyring.
 
 You can verify or recover a file with the CLI alone. It prompts for the passphrase without echoing it.
 

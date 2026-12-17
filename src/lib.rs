@@ -123,6 +123,10 @@ impl Vault {
         &self.path
     }
 
+    pub fn id(&self) -> Uuid {
+        Uuid::from_bytes(self.salt)
+    }
+
     pub fn prepare_save(&self, notes: &Notes) -> Result<PendingSave> {
         Ok(PendingSave {
             path: self.path.clone(),
@@ -210,6 +214,17 @@ pub fn recover(path: &Path, passphrase: &str) -> Result<Notes> {
     let bytes = read_snapshot(path)?;
     let key = derive(passphrase, &header_salt(&bytes)?)?;
     decode(&bytes, &key)
+}
+
+pub fn vault_id(path: &Path) -> Result<Uuid> {
+    Ok(Uuid::from_bytes(header_salt(&read_snapshot(path)?)?))
+}
+
+/// Copies the committed vault file without decrypting it or taking the writer lock.
+pub fn backup_locked(source: &Path, destination: &Path) -> Result<()> {
+    let destination = backup_path(destination)?;
+    let bytes = read_snapshot(source)?;
+    write_file(&destination, &bytes, false)
 }
 
 pub fn default_vault_path() -> Result<PathBuf> {

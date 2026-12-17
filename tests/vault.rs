@@ -7,6 +7,26 @@ use tempfile::tempdir;
 const PASSPHRASE: &str = "synthetic orchard canoe starlight";
 
 #[test]
+fn locked_backup_copies_the_committed_file_without_a_passphrase() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("vault.locknote");
+    let backup = root.path().join("backup.locknote");
+    let vault = Vault::create(&path, PASSPHRASE)?;
+    let mut note = Note::new();
+    note.body = "This edit is still pending".into();
+    let pending = vault.prepare_save(&Notes { notes: vec![note] })?;
+
+    locknote::backup_locked(&path, &backup)?;
+    assert_eq!(fs::read(&path)?, fs::read(&backup)?);
+    assert_eq!(vault.id(), locknote::vault_id(&backup)?);
+    assert!(recover(&backup, PASSPHRASE)?.notes.is_empty());
+    assert!(locknote::backup_locked(&path, &backup).is_err());
+    pending.commit()?;
+    assert_ne!(fs::read(&path)?, fs::read(&backup)?);
+    Ok(())
+}
+
+#[test]
 fn encrypted_saves_and_backups_round_trip_without_the_gui() -> Result<()> {
     let root = tempdir()?;
     let path = root.path().join("vault.locknote");

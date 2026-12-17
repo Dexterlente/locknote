@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, ViewportCommand};
 use locknote::{Note, Notes, Vault};
 use uuid::Uuid;
@@ -14,21 +14,21 @@ const ACCENT: Color32 = Color32::from_rgb(126, 232, 191);
 const MUTED: Color32 = Color32::from_rgb(161, 173, 180);
 const ERROR: Color32 = Color32::from_rgb(255, 159, 148);
 const SURFACE: Color32 = Color32::from_rgb(21, 28, 31);
+const SYSTEM_KEYRING: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
 fn main() -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/locknote.png"))
-        .expect("the bundled Locknote icon must be a valid PNG");
+    let icon = std::sync::Arc::new(app_icon());
     eframe::run_native(
         "Locknote",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_app_id("locknote")
-                .with_icon(icon)
+                .with_icon(icon.clone())
                 .with_inner_size([1020.0, 680.0])
                 .with_min_inner_size([680.0, 480.0]),
             ..Default::default()
         },
-        Box::new(|creation| {
+        Box::new(move |creation| {
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = SURFACE;
             visuals.window_fill = Color32::from_rgb(26, 36, 39);
@@ -39,7 +39,11 @@ fn main() -> eframe::Result {
                 style.spacing.item_spacing = egui::vec2(10.0, 10.0);
                 style.spacing.button_padding = egui::vec2(12.0, 7.0);
             });
-            Ok(Box::new(Locknote::new()))
+            Ok(Box::new(Locknote::new_with_path(
+                locknote::default_vault_path(),
+                &creation.egui_ctx,
+                &icon,
+            )))
         }),
     )
 }
@@ -129,13 +133,23 @@ impl Session {
     }
 }
 
+struct Authenticated {
+    session: Session,
+    keyring_warning: Option<String>,
+}
+
 struct Locknote {
     path: Result<PathBuf>,
+    logo: egui::TextureHandle,
     session: Option<Session>,
     password: PassphraseEntry,
     confirmation: PassphraseEntry,
-    auth: Option<Receiver<Result<Session>>>,
+    auth: Option<Receiver<Result<Authenticated>>>,
     auth_error: Option<String>,
+    remember_passphrase: bool,
+    keyring_warning: Option<String>,
+    locked_action: Option<Receiver<Result<Option<String>>>>,
+    locked_notice: Option<(String, bool)>,
     restoring: bool,
     file_path: String,
     selected: Option<Uuid>,
@@ -151,22 +165,30 @@ struct Locknote {
 }
 
 impl Locknote {
-    fn new() -> Self {
-        Self::new_with_path(locknote::default_vault_path())
-    }
-
-    fn new_with_path(path: Result<PathBuf>) -> Self {
+    fn new_with_path(path: Result<PathBuf>, ctx: &egui::Context, icon: &egui::IconData) -> Self {
         let auto_lock = path
             .as_ref()
             .ok()
             .map_or(5, |path| locknote::load_auto_lock(path));
         Self {
             path,
+            logo: ctx.load_texture(
+                "Locknote logo",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
             session: None,
             password: PassphraseEntry::default(),
             confirmation: PassphraseEntry::default(),
             auth: None,
             auth_error: None,
+            remember_passphrase: false,
+            keyring_warning: None,
+            locked_action: None,
+            locked_notice: None,
             restoring: false,
             file_path: String::new(),
             selected: None,
@@ -183,6 +205,9 @@ impl Locknote {
     }
 
     fn submit_unlock(&mut self, ctx: &egui::Context, exists: bool) {
+        if self.lock_screen_busy() {
+            return;
+        }
         let Ok(path) = &self.path else { return };
         self.auth_error = None;
         if self.password.text.is_empty() {
@@ -202,7 +227,9 @@ impl Locknote {
         let restoring = self.restoring;
         let source = PathBuf::from(&self.file_path);
         let password = self.password.take();
+        let remember = std::mem::take(&mut self.remember_passphrase);
         self.confirmation.clear();
+        self.locked_notice = None;
         clear_gui_secrets(ctx);
         match worker(ctx, move || {
             let (vault, notes) = if exists {
@@ -216,16 +243,87 @@ impl Locknote {
             } else {
                 (Vault::create(&path, &password)?, Notes::default())
             };
-            Ok(Session::new(vault, notes))
+            let keyring_warning = if remember {
+                keyring_entry(vault.id())
+                    .and_then(|entry| {
+                        entry
+                            .set_password(&password)
+                            .context("Could not save to the system keyring")
+                    })
+                    .err()
+                    .map(|error| format!("Passphrase was not saved. {error:#}"))
+            } else {
+                None
+            };
+            Ok(Authenticated {
+                session: Session::new(vault, notes),
+                keyring_warning,
+            })
         }) {
             Ok(receiver) => self.auth = Some(receiver),
             Err(error) => self.auth_error = Some(error.to_string()),
         }
     }
 
+    fn unlock_with_saved_passphrase(&mut self, ctx: &egui::Context) {
+        if self.lock_screen_busy() {
+            return;
+        }
+        let Ok(path) = &self.path else { return };
+        let path = path.clone();
+        self.auth_error = None;
+        self.locked_notice = None;
+        self.password.clear();
+        self.remember_passphrase = false;
+        clear_gui_secrets(ctx);
+        match worker(ctx, move || {
+            let entry = keyring_entry(locknote::vault_id(&path)?)?;
+            let password = match entry.get_password() {
+                Ok(password) => Zeroizing::new(password),
+                Err(keyring::Error::NoEntry) => {
+                    return Err(anyhow!("There is no saved passphrase for this vault."));
+                }
+                Err(error) => return Err(error).context("Could not read the system keyring"),
+            };
+            let (vault, notes) = Vault::open(&path, &password)?;
+            Ok(Authenticated {
+                session: Session::new(vault, notes),
+                keyring_warning: None,
+            })
+        }) {
+            Ok(receiver) => self.auth = Some(receiver),
+            Err(error) => self.auth_error = Some(error.to_string()),
+        }
+    }
+
+    fn start_locked_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: impl FnOnce(PathBuf) -> Result<Option<String>> + Send + 'static,
+    ) {
+        if self.lock_screen_busy() {
+            return;
+        }
+        let Ok(path) = &self.path else { return };
+        let path = path.clone();
+        self.locked_notice = None;
+        self.auth_error = None;
+        self.password.visible = false;
+        match worker(ctx, move || action(path)) {
+            Ok(receiver) => self.locked_action = Some(receiver),
+            Err(error) => self.locked_notice = Some((error.to_string(), true)),
+        }
+    }
+
+    fn lock_screen_busy(&self) -> bool {
+        self.auth.is_some() || self.locked_action.is_some()
+    }
+
     fn request_finish(&mut self, ctx: &egui::Context, finish: Finish) {
         self.finish = Some(finish);
         self.password.clear();
+        self.remember_passphrase = false;
+        self.keyring_warning = None;
         self.search.zeroize();
         self.delete = None;
         self.settings = false;
@@ -251,25 +349,37 @@ impl Locknote {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.locked_action.as_ref().and_then(completed) {
+            self.locked_action = None;
+            self.locked_notice = match result {
+                Ok(message) => message.map(|message| (message, false)),
+                Err(error) => Some((format!("{error:#}"), true)),
+            };
+        }
         if let Some(result) = self.auth.as_ref().and_then(completed) {
             self.auth = None;
             match result {
-                Ok(session) => {
+                Ok(Authenticated {
+                    session,
+                    keyring_warning,
+                }) => {
                     self.selected = session.notes.notes.last().map(|note| note.id);
                     self.session = Some(session);
+                    self.keyring_warning = keyring_warning;
                     self.last_input = Instant::now();
                     self.restoring = false;
                     self.file_path.clear();
                 }
-                Err(error) => self.auth_error = Some(error.to_string()),
+                Err(error) => self.auth_error = Some(format!("{error:#}")),
             }
         }
-        if ctx.input(|input| input.viewport().close_requested())
-            && !self.allow_close
-            && self.session.is_some()
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.request_finish(ctx, Finish::Close);
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
+            if self.session.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.request_finish(ctx, Finish::Close);
+            } else if self.locked_action.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         }
         if self.session.is_none() {
             return;
@@ -314,11 +424,11 @@ impl Locknote {
         }
     }
 
-    fn unlock_ui(&mut self, ctx: &egui::Context) {
+    fn unlock_ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(50.0);
-                brand(ui);
+                brand(ui, &self.logo);
                 ui.add_space(24.0);
                 let Ok(path) = &self.path else {
                     ui.colored_label(ERROR, self.path.as_ref().unwrap_err().to_string());
@@ -335,7 +445,7 @@ impl Locknote {
                 ui.heading(title);
                 ui.label(RichText::new("Your notes are encrypted on this device.").color(MUTED));
                 ui.add_space(9.0);
-                ui.add_enabled_ui(self.auth.is_none(), |ui| {
+                ui.add_enabled_ui(!self.lock_screen_busy(), |ui| {
                     if self.restoring && !exists {
                         ui.add(
                             TextEdit::singleline(&mut self.file_path)
@@ -352,6 +462,13 @@ impl Locknote {
                     let enter = (password.lost_focus()
                         || confirm.is_some_and(|response| response.lost_focus()))
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if SYSTEM_KEYRING {
+                        ui.checkbox(&mut self.remember_passphrase, "Remember passphrase on this device")
+                            .on_hover_text("Save in your operating system's keyring.");
+                        if self.remember_passphrase {
+                            ui.label("Anyone who can use your unlocked system keyring can open this vault.");
+                        }
+                    }
                     if ui
                         .button(if exists {
                             "Unlock"
@@ -364,6 +481,28 @@ impl Locknote {
                         || enter
                     {
                         self.submit_unlock(ctx, exists);
+                    }
+                    if exists {
+                        if SYSTEM_KEYRING {
+                            if ui.button("Unlock with saved passphrase").clicked() {
+                                self.unlock_with_saved_passphrase(ctx);
+                            }
+                            if ui.link("Forget saved passphrase").clicked() {
+                                self.start_locked_action(ctx, forget_passphrase);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Save Backup…").on_hover_text("Copy the encrypted vault to a folder without unlocking it.").clicked() {
+                            let mut dialog = rfd::FileDialog::new()
+                                .set_parent(frame)
+                                .set_title("Choose a folder for the encrypted backup");
+                            if let Some(dirs) = directories::UserDirs::new() {
+                                let start = dirs.document_dir().filter(|path| path.is_dir())
+                                    .unwrap_or_else(|| dirs.home_dir());
+                                dialog = dialog.set_directory(start);
+                            }
+                            self.start_locked_action(ctx, move |path| choose_locked_backup(dialog, path));
+                        }
                     }
                     if !exists
                         && ui
@@ -378,14 +517,18 @@ impl Locknote {
                         self.auth_error = None;
                         self.password.clear();
                         self.confirmation.clear();
+                        self.remember_passphrase = false;
                         clear_gui_secrets(ctx);
                     }
                 });
-                if self.auth.is_some() {
+                if self.lock_screen_busy() {
                     ui.spinner();
                 }
                 if let Some(error) = &self.auth_error {
                     ui.colored_label(ERROR, error);
+                }
+                if let Some((message, failed)) = &self.locked_notice {
+                    ui.colored_label(if *failed { ERROR } else { ACCENT }, message);
                 }
             });
         });
@@ -399,7 +542,7 @@ impl Locknote {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
-                brand(ui);
+                brand(ui, &self.logo);
                 if let Some(error) = &session.error {
                     ui.heading("Unsaved changes");
                     ui.label("Your notes are hidden. Retry saving or discard the unsaved edits to finish locking.");
@@ -442,7 +585,7 @@ impl Locknote {
             .frame(Frame::new().fill(SURFACE).inner_margin(14))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    brand(ui);
+                    brand(ui, &self.logo);
                     let (status, color) = session.status();
                     ui.label(RichText::new(status).size(13.0).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -528,6 +671,12 @@ impl Locknote {
             .show(ctx, |ui| {
                 if let Some(error) = &session.error {
                     ui.colored_label(ERROR, error);
+                }
+                if let Some(warning) = &self.keyring_warning {
+                    ui.colored_label(ERROR, warning);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.keyring_warning = None;
+                    }
                 }
                 if self.settings {
                     ui.heading("Settings");
@@ -652,20 +801,80 @@ impl Locknote {
 }
 
 impl eframe::App for Locknote {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.tick(ctx);
         if self.finish.is_some() {
             self.pending_lock_ui(ctx);
         } else if self.session.is_some() {
             self.notes_ui(ctx);
         } else {
-            self.unlock_ui(ctx);
+            self.unlock_ui(ctx, frame);
         }
     }
 }
 
-fn brand(ui: &mut egui::Ui) {
-    ui.label(RichText::new("Locknote").size(24.0).strong().color(ACCENT));
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/locknote.png"))
+        .expect("the bundled Locknote icon must be a valid PNG")
+}
+
+fn keyring_entry(id: Uuid) -> Result<keyring::Entry> {
+    ensure!(
+        SYSTEM_KEYRING,
+        "No system keyring is available on this platform."
+    );
+    keyring::Entry::new("Locknote", &format!("vault-{id}"))
+        .context("Could not access the system keyring")
+}
+
+fn forget_passphrase(path: PathBuf) -> Result<Option<String>> {
+    let message = match keyring_entry(locknote::vault_id(&path)?)?.delete_credential() {
+        Ok(()) => "Removed saved passphrase from the system keyring.",
+        Err(keyring::Error::NoEntry) => "There is no saved passphrase for this vault.",
+        Err(error) => return Err(error).context("Could not remove the saved passphrase"),
+    };
+    Ok(Some(message.into()))
+}
+
+fn choose_locked_backup(dialog: rfd::FileDialog, path: PathBuf) -> Result<Option<String>> {
+    let Some(folder) = dialog.pick_folder() else {
+        return Ok(None);
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!(
+        "locknote-backup-{}-{}.locknote",
+        locknote::unix_seconds(),
+        &suffix[..8]
+    );
+    let destination = folder.join(name);
+    locknote::backup_locked(&path, &destination)?;
+    Ok(Some(format!(
+        "Encrypted backup saved to {}",
+        destination.display()
+    )))
+}
+
+fn brand(ui: &mut egui::Ui, logo: &egui::TextureHandle) {
+    let title = egui::RichText::new("Locknote")
+        .size(24.0)
+        .strong()
+        .color(ACCENT);
+    let title = egui::WidgetText::from(title).into_galley(
+        ui,
+        None,
+        f32::INFINITY,
+        egui::TextStyle::Heading,
+    );
+    let logo_size = egui::Vec2::splat(32.0);
+    let width = title.size().x + logo_size.x + ui.spacing().item_spacing.x;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, logo_size.y),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.image((logo.id(), logo_size));
+            ui.label(title);
+        },
+    );
 }
 
 #[derive(Default)]
@@ -826,14 +1035,14 @@ mod tests {
         let mut note = Note::new();
         note.body = "unsaved content".into();
 
-        let mut app = Locknote::new_with_path(Ok(path));
+        let context = egui::Context::default();
+        let mut app = Locknote::new_with_path(Ok(path), &context, &app_icon());
         let mut session = Session::new(vault, Notes { notes: vec![note] });
         session.edited();
         let (sender, receiver) = mpsc::channel();
         session.saving = Some((session.revision, receiver));
         app.session = Some(session);
 
-        let context = egui::Context::default();
         app.request_finish(&context, Finish::Lock);
         sender.send(Err(anyhow!("Synthetic write failure")))?;
         app.tick(&context);

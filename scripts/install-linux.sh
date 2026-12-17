@@ -15,6 +15,7 @@ fi
 
 launcher="$data_root/applications/locknote.desktop"
 icons="$data_root/icons/hicolor/256x256/apps"
+icon="$icons/locknote.png"
 executable="$install_root/bin/locknote"
 case $executable in
     *'='* | *$'\n'* | *$'\r'*)
@@ -29,7 +30,13 @@ fi
 
 cargo install --locked --path "$project" --root "$install_root"
 install -d -- "$(dirname -- "$launcher")" "$icons"
-install -m 644 -- "$project/assets/locknote.png" "$icons/locknote.png"
+install -m 644 -- "$project/assets/locknote.png" "$icon"
+
+# Resolve the icon directly, including when the desktop's theme cache is stale.
+icon=${icon//\\/\\\\}
+icon=${icon//$'\n'/\\n}
+icon=${icon//$'\r'/\\r}
+icon=${icon//$'\t'/\\t}
 
 # The desktop entry unescapes its string value before parsing the Exec command.
 executable=${executable//\\/\\\\\\\\}
@@ -44,7 +51,7 @@ printf '%s\n' \
     'Name=Locknote' \
     'Comment=Keep encrypted notes on this device' \
     "Exec=\"${executable}\"" \
-    'Icon=locknote' \
+    "Icon=$icon" \
     'Terminal=false' \
     'Categories=Office;' \
     'StartupWMClass=locknote' > "$launcher"
