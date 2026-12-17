@@ -1,0 +1,5 @@
+/target/
+
+# Local notes, encrypted backups, and working files
+*.locknote
+*.locknote.*

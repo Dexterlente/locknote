@@ -1,0 +1,781 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, ensure};
+use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, ViewportCommand};
+use locknote::{Note, Notes, Vault};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+const ACCENT: Color32 = Color32::from_rgb(126, 232, 191);
+const MUTED: Color32 = Color32::from_rgb(161, 173, 180);
+const ERROR: Color32 = Color32::from_rgb(255, 159, 148);
+const SURFACE: Color32 = Color32::from_rgb(21, 28, 31);
+
+fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/locknote.png"))
+        .expect("the bundled Locknote icon must be a valid PNG");
+    eframe::run_native(
+        "Locknote",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_app_id("locknote")
+                .with_icon(icon)
+                .with_inner_size([1020.0, 680.0])
+                .with_min_inner_size([680.0, 480.0]),
+            ..Default::default()
+        },
+        Box::new(|creation| {
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = SURFACE;
+            visuals.window_fill = Color32::from_rgb(26, 36, 39);
+            visuals.extreme_bg_color = Color32::from_rgb(15, 22, 25);
+            visuals.selection.bg_fill = Color32::from_rgb(36, 99, 81);
+            creation.egui_ctx.set_visuals(visuals);
+            creation.egui_ctx.style_mut(|style| {
+                style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+                style.spacing.button_padding = egui::vec2(12.0, 7.0);
+            });
+            Ok(Box::new(Locknote::new()))
+        }),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    Lock,
+    Close,
+}
+
+struct Session {
+    vault: Vault,
+    notes: Notes,
+    revision: u64,
+    committed: u64,
+    first_edit: Instant,
+    last_edit: Instant,
+    saving: Option<(u64, Receiver<Result<()>>)>,
+    error: Option<String>,
+}
+
+impl Session {
+    fn new(vault: Vault, notes: Notes) -> Self {
+        let now = Instant::now();
+        Self {
+            vault,
+            notes,
+            revision: 0,
+            committed: 0,
+            first_edit: now,
+            last_edit: now,
+            saving: None,
+            error: None,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.revision != self.committed
+    }
+
+    fn edited(&mut self) {
+        let now = Instant::now();
+        if !self.dirty() {
+            self.first_edit = now;
+        }
+        self.last_edit = now;
+        self.revision += 1;
+    }
+
+    fn start_save(&mut self, ctx: &egui::Context) {
+        if !self.dirty() || self.saving.is_some() {
+            return;
+        }
+        self.error = None;
+        let job = self
+            .vault
+            .prepare_save(&self.notes)
+            .and_then(|snapshot| worker(ctx, move || snapshot.commit()));
+        match job {
+            Ok(receiver) => self.saving = Some((self.revision, receiver)),
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn poll_save(&mut self) {
+        if let Some((revision, receiver)) = &self.saving
+            && let Some(result) = completed(receiver)
+        {
+            match result {
+                Ok(()) => self.committed = *revision,
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+            self.saving = None;
+        }
+    }
+
+    fn status(&self) -> (&str, Color32) {
+        if self.error.is_some() {
+            ("Save failed", ERROR)
+        } else if self.saving.is_some() {
+            ("Saving…", MUTED)
+        } else if self.dirty() {
+            ("Unsaved changes", MUTED)
+        } else {
+            ("Saved locally", ACCENT)
+        }
+    }
+}
+
+struct Locknote {
+    path: Result<PathBuf>,
+    session: Option<Session>,
+    password: Zeroizing<String>,
+    confirmation: Zeroizing<String>,
+    auth: Option<Receiver<Result<Session>>>,
+    auth_error: Option<String>,
+    restoring: bool,
+    file_path: String,
+    selected: Option<Uuid>,
+    search: Zeroizing<String>,
+    delete: Option<Uuid>,
+    finish: Option<Finish>,
+    allow_close: bool,
+    last_input: Instant,
+    auto_lock: u64,
+    settings: bool,
+    backup: Option<PathBuf>,
+    message: Option<(String, bool)>,
+}
+
+impl Locknote {
+    fn new() -> Self {
+        Self::new_with_path(locknote::default_vault_path())
+    }
+
+    fn new_with_path(path: Result<PathBuf>) -> Self {
+        let auto_lock = path
+            .as_ref()
+            .ok()
+            .map_or(5, |path| locknote::load_auto_lock(path));
+        Self {
+            path,
+            session: None,
+            password: Zeroizing::default(),
+            confirmation: Zeroizing::default(),
+            auth: None,
+            auth_error: None,
+            restoring: false,
+            file_path: String::new(),
+            selected: None,
+            search: Zeroizing::default(),
+            delete: None,
+            finish: None,
+            allow_close: false,
+            last_input: Instant::now(),
+            auto_lock,
+            settings: false,
+            backup: None,
+            message: None,
+        }
+    }
+
+    fn submit_unlock(&mut self, ctx: &egui::Context, exists: bool) {
+        let Ok(path) = &self.path else { return };
+        self.auth_error = None;
+        if self.password.is_empty() {
+            self.auth_error = Some("Enter a passphrase.".into());
+            return;
+        }
+        if !exists
+            && !self.restoring
+            && (*self.password != *self.confirmation || self.password.chars().count() < 12)
+        {
+            self.auth_error =
+                Some("Use at least 12 characters and enter the same passphrase twice.".into());
+            return;
+        }
+        let path = path.clone();
+        let restoring = self.restoring;
+        let source = PathBuf::from(&self.file_path);
+        let password = std::mem::take(&mut self.password);
+        self.confirmation.zeroize();
+        clear_gui_secrets(ctx);
+        match worker(ctx, move || {
+            let (vault, notes) = if exists {
+                Vault::open(&path, &password)?
+            } else if restoring {
+                ensure!(
+                    source.is_absolute(),
+                    "Enter the full path to the encrypted backup."
+                );
+                Vault::restore(&path, &source, &password)?
+            } else {
+                (Vault::create(&path, &password)?, Notes::default())
+            };
+            Ok(Session::new(vault, notes))
+        }) {
+            Ok(receiver) => self.auth = Some(receiver),
+            Err(error) => self.auth_error = Some(error.to_string()),
+        }
+    }
+
+    fn request_finish(&mut self, ctx: &egui::Context, finish: Finish) {
+        self.finish = Some(finish);
+        self.password.zeroize();
+        self.search.zeroize();
+        self.delete = None;
+        self.settings = false;
+        self.backup = None;
+        self.message = None;
+        self.file_path.clear();
+        clear_gui_secrets(ctx);
+        ctx.request_repaint();
+    }
+
+    fn close_or_lock(&mut self, ctx: &egui::Context) {
+        let finish = self.finish.take();
+        self.session = None;
+        self.auth_error = None;
+        self.restoring = false;
+        self.selected = None;
+        self.password.zeroize();
+        clear_gui_secrets(ctx);
+        if finish == Some(Finish::Close) {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.auth.as_ref().and_then(completed) {
+            self.auth = None;
+            match result {
+                Ok(session) => {
+                    self.selected = session.notes.notes.last().map(|note| note.id);
+                    self.session = Some(session);
+                    self.last_input = Instant::now();
+                    self.restoring = false;
+                    self.file_path.clear();
+                }
+                Err(error) => self.auth_error = Some(error.to_string()),
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.allow_close
+            && self.session.is_some()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.request_finish(ctx, Finish::Close);
+        }
+        if self.session.is_none() {
+            return;
+        }
+        let timeout = Duration::from_secs(self.auto_lock * 60);
+        if self.finish.is_none() {
+            if self.last_input.elapsed() >= timeout {
+                self.request_finish(ctx, Finish::Lock);
+            } else {
+                if ctx.input(|input| input.focused && !input.events.is_empty()) {
+                    self.last_input = Instant::now();
+                }
+                ctx.request_repaint_after(timeout.saturating_sub(self.last_input.elapsed()));
+            }
+        }
+        let session = self.session.as_mut().unwrap();
+        session.poll_save();
+        if session.dirty() && session.error.is_none() && session.saving.is_none() {
+            let wait = Duration::from_secs(1)
+                .saturating_sub(session.last_edit.elapsed())
+                .min(Duration::from_secs(5).saturating_sub(session.first_edit.elapsed()));
+            if wait.is_zero() || self.finish.is_some() || self.backup.is_some() {
+                session.start_save(ctx);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        if session.error.is_none() && !session.dirty() && session.saving.is_none() {
+            if self.finish.is_some() {
+                self.close_or_lock(ctx);
+            } else if let Some(path) = self.backup.take() {
+                self.message = Some(match session.vault.backup(&path) {
+                    Ok(()) => (
+                        format!("Encrypted backup saved to {}", path.display()),
+                        false,
+                    ),
+                    Err(error) => (error.to_string(), true),
+                });
+            }
+        } else if session.error.is_some() {
+            self.backup = None;
+        }
+    }
+
+    fn unlock_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(50.0);
+                brand(ui);
+                ui.add_space(24.0);
+                let Ok(path) = &self.path else {
+                    ui.colored_label(ERROR, self.path.as_ref().unwrap_err().to_string());
+                    return;
+                };
+                let exists = path.exists();
+                let title = if exists {
+                    "Unlock your notes"
+                } else if self.restoring {
+                    "Restore a vault"
+                } else {
+                    "Create your vault"
+                };
+                ui.heading(title);
+                ui.label(RichText::new("Your notes are encrypted on this device.").color(MUTED));
+                ui.add_space(9.0);
+                ui.add_enabled_ui(self.auth.is_none(), |ui| {
+                    if self.restoring && !exists {
+                        ui.add(
+                            TextEdit::singleline(&mut self.file_path)
+                                .hint_text("Full path to backup.locknote")
+                                .desired_width(360.0),
+                        );
+                    }
+                    let password = ui.add(password_field(&mut self.password, "Vault passphrase"));
+                    let confirm = if !exists && !self.restoring {
+                        Some(ui.add(password_field(&mut self.confirmation, "Confirm passphrase")))
+                    } else {
+                        None
+                    };
+                    let enter = (password.lost_focus()
+                        || confirm.is_some_and(|response| response.lost_focus()))
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui
+                        .button(if exists {
+                            "Unlock"
+                        } else if self.restoring {
+                            "Restore backup"
+                        } else {
+                            "Create vault"
+                        })
+                        .clicked()
+                        || enter
+                    {
+                        self.submit_unlock(ctx, exists);
+                    }
+                    if !exists
+                        && ui
+                            .link(if self.restoring {
+                                "Create a new vault"
+                            } else {
+                                "Restore an encrypted backup"
+                            })
+                            .clicked()
+                    {
+                        self.restoring = !self.restoring;
+                        self.auth_error = None;
+                        self.password.zeroize();
+                        self.confirmation.zeroize();
+                        clear_gui_secrets(ctx);
+                    }
+                });
+                if self.auth.is_some() {
+                    ui.spinner();
+                }
+                if let Some(error) = &self.auth_error {
+                    ui.colored_label(ERROR, error);
+                }
+            });
+        });
+    }
+
+    fn pending_lock_ui(&mut self, ctx: &egui::Context) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let mut discard = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                brand(ui);
+                if let Some(error) = &session.error {
+                    ui.heading("Unsaved changes");
+                    ui.label("Your notes are hidden. Retry saving or discard the unsaved edits to finish locking.");
+                    ui.colored_label(ERROR, error);
+                    if ui.button("Retry save").clicked() {
+                        session.start_save(ctx);
+                    }
+                    if ui.button("Discard unsaved edits").clicked() {
+                        discard = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.add(password_field(&mut self.password, "Passphrase to return to notes"));
+                    if ui.button("Return to notes").clicked() {
+                        let password = std::mem::take(&mut self.password);
+                        self.auth_error = session.vault.check_passphrase(&password).err().map(|e| e.to_string());
+                        clear_gui_secrets(ctx);
+                        if self.auth_error.is_none() {
+                            self.finish = None;
+                            self.last_input = Instant::now();
+                        }
+                    }
+                    if let Some(error) = &self.auth_error {
+                        ui.colored_label(ERROR, error);
+                    }
+                } else {
+                    ui.heading("Saving before locking…");
+                    ui.spinner();
+                }
+            });
+        });
+        if discard {
+            self.close_or_lock(ctx);
+        }
+    }
+
+    fn notes_ui(&mut self, ctx: &egui::Context) {
+        let session = self.session.as_mut().unwrap();
+        let mut lock = false;
+        egui::TopBottomPanel::top("toolbar")
+            .frame(Frame::new().fill(SURFACE).inner_margin(14))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    brand(ui);
+                    let (status, color) = session.status();
+                    ui.label(RichText::new(status).size(13.0).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        lock = ui.button("Lock").clicked();
+                        if ui.button("Settings").clicked() {
+                            self.settings = !self.settings;
+                        }
+                        if ui.button("Save").clicked() {
+                            session.start_save(ctx);
+                        }
+                    });
+                });
+            });
+        if lock {
+            self.request_finish(ctx, Finish::Lock);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            session.start_save(ctx);
+        }
+
+        egui::SidePanel::left("notes")
+            .default_width(246.0)
+            .width_range(210.0..=350.0)
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(26, 36, 39))
+                    .inner_margin(16),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Notes");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("+ New note").clicked() {
+                            let note = Note::new();
+                            self.selected = Some(note.id);
+                            self.search.zeroize();
+                            session.notes.notes.push(note);
+                            session.edited();
+                        }
+                    });
+                });
+                ui.add(
+                    TextEdit::singleline(&mut *self.search)
+                        .hint_text("Search notes")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                let query = Zeroizing::new(self.search.trim().to_lowercase());
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut matches = 0;
+                    for note in session.notes.notes.iter().rev() {
+                        if !query.is_empty() && !matches_query(note, &query) {
+                            continue;
+                        }
+                        matches += 1;
+                        let title = note.label();
+                        let response = ui.add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::selectable(self.selected == Some(note.id), title)
+                                .truncate(),
+                        );
+                        if response.clicked() {
+                            self.selected = Some(note.id);
+                            self.delete = None;
+                        }
+                    }
+                    if matches == 0 {
+                        ui.label(
+                            RichText::new(if query.is_empty() {
+                                "No notes yet"
+                            } else {
+                                "No matching notes"
+                            })
+                            .color(MUTED),
+                        );
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(SURFACE).inner_margin(24))
+            .show(ctx, |ui| {
+                if let Some(error) = &session.error {
+                    ui.colored_label(ERROR, error);
+                }
+                if self.settings {
+                    ui.heading("Settings");
+                    let previous_timeout = self.auto_lock;
+                    egui::ComboBox::from_label("Auto-lock after")
+                        .selected_text(format!("{} min", self.auto_lock))
+                        .show_ui(ui, |ui| {
+                            for minutes in [1, 5, 15, 30] {
+                                ui.selectable_value(
+                                    &mut self.auto_lock,
+                                    minutes,
+                                    format!("{minutes} min"),
+                                );
+                            }
+                        });
+                    if self.auto_lock != previous_timeout {
+                        self.last_input = Instant::now();
+                        if let Err(error) =
+                            locknote::save_auto_lock(session.vault.path(), self.auto_lock)
+                        {
+                            self.message = Some((error.to_string(), true));
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Data file");
+                    ui.monospace(session.vault.path().display().to_string());
+                    if ui.button("Open Data Folder").clicked()
+                        && let Err(error) = open_folder(session.vault.path().parent().unwrap())
+                    {
+                        self.message = Some((error.to_string(), true));
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Encrypted backup");
+                    ui.add(
+                        TextEdit::singleline(&mut self.file_path)
+                            .hint_text("Full path to a new backup.locknote")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui
+                        .add_enabled(self.backup.is_none(), egui::Button::new("Save Backup"))
+                        .clicked()
+                    {
+                        if self.file_path.trim().is_empty() {
+                            self.message = Some(("Enter a destination path.".into(), true));
+                        } else {
+                            self.message = None;
+                            self.backup = Some(PathBuf::from(self.file_path.trim()));
+                            session.start_save(ctx);
+                            ctx.request_repaint();
+                        }
+                    }
+                    if self.backup.is_some() {
+                        ui.label("Preparing encrypted backup…");
+                    }
+                    if let Some((message, failed)) = &self.message {
+                        ui.colored_label(if *failed { ERROR } else { ACCENT }, message);
+                    }
+                    return;
+                }
+                let Some(index) = session
+                    .notes
+                    .notes
+                    .iter()
+                    .position(|note| Some(note.id) == self.selected)
+                else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(98.0);
+                        ui.heading("Your notebook");
+                        ui.label("Create a note or select one from the sidebar.");
+                    });
+                    return;
+                };
+                let note = &mut session.notes.notes[index];
+                let mut remove = false;
+                ui.horizontal(|ui| {
+                    if self.delete == Some(note.id) {
+                        ui.label("Delete this note?");
+                        remove = ui.button("Delete note").clicked();
+                        if ui.button("Cancel").clicked() {
+                            self.delete = None;
+                        }
+                    } else if ui.button("Delete…").clicked() {
+                        self.delete = Some(note.id);
+                    }
+                });
+                if remove {
+                    session.notes.notes.remove(index);
+                    self.selected = session.notes.notes.last().map(|note| note.id);
+                    self.delete = None;
+                    clear_gui_secrets(ctx);
+                    session.edited();
+                    return;
+                }
+                let title = ui.add(
+                    TextEdit::singleline(&mut note.title)
+                        .id_source(("title", note.id))
+                        .font(egui::TextStyle::Heading)
+                        .hint_text("Untitled")
+                        .char_limit(512)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                let mut body_changed = false;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    body_changed = ui
+                        .add_sized(
+                            [ui.available_width(), ui.available_height().max(170.0)],
+                            TextEdit::multiline(&mut note.body)
+                                .id_source(("body", note.id))
+                                .char_limit(1_000_000)
+                                .hint_text("Write your note…")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                });
+                if title.changed() || body_changed {
+                    note.updated_at = locknote::unix_seconds();
+                    session.edited();
+                }
+            });
+    }
+}
+
+impl eframe::App for Locknote {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+        if self.finish.is_some() {
+            self.pending_lock_ui(ctx);
+        } else if self.session.is_some() {
+            self.notes_ui(ctx);
+        } else {
+            self.unlock_ui(ctx);
+        }
+    }
+}
+
+fn brand(ui: &mut egui::Ui) {
+    ui.label(RichText::new("Locknote").size(24.0).strong().color(ACCENT));
+}
+
+fn password_field<'a>(value: &'a mut String, placeholder: &'a str) -> TextEdit<'a> {
+    TextEdit::singleline(value)
+        .password(true)
+        .char_limit(1024)
+        .hint_text(placeholder)
+        .desired_width(300.0)
+}
+
+fn clear_gui_secrets(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| memory.data = Default::default());
+}
+
+fn matches_query(note: &Note, query: &str) -> bool {
+    Zeroizing::new(note.label().to_lowercase()).contains(query)
+        || Zeroizing::new(note.body.to_lowercase()).contains(query)
+}
+
+fn worker<T: Send + 'static>(
+    ctx: &egui::Context,
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<Receiver<Result<T>>> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new().spawn(move || {
+        let _ = sender.send(task());
+        ctx.request_repaint();
+    })?;
+    Ok(receiver)
+}
+
+fn completed<T>(receiver: &Receiver<Result<T>>) -> Option<Result<T>> {
+    match receiver.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Disconnected) => {
+            Some(Err(anyhow!("The background task stopped unexpectedly.")))
+        }
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
+fn open_folder(path: &std::path::Path) -> Result<()> {
+    let command = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(command).arg(path).spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_an_older_save_keeps_new_edits_pending() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("vault.locknote");
+        let vault = Vault::create(&path, "synthetic test passphrase")?;
+        let mut session = Session::new(vault, Notes::default());
+        session.edited();
+        let (sender, receiver) = mpsc::channel();
+        session.saving = Some((session.revision, receiver));
+        session.edited();
+        sender.send(Ok(()))?;
+        session.poll_save();
+        assert_eq!(session.committed, 1);
+        assert_eq!(session.revision, 2);
+        assert!(session.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_session_hidden_and_the_edit_pending() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("vault.locknote");
+        let vault = Vault::create(&path, "synthetic test passphrase")?;
+        let mut note = Note::new();
+        note.body = "unsaved content".into();
+
+        let mut app = Locknote::new_with_path(Ok(path));
+        let mut session = Session::new(vault, Notes { notes: vec![note] });
+        session.edited();
+        let (sender, receiver) = mpsc::channel();
+        session.saving = Some((session.revision, receiver));
+        app.session = Some(session);
+
+        let context = egui::Context::default();
+        app.request_finish(&context, Finish::Lock);
+        sender.send(Err(anyhow!("Synthetic write failure")))?;
+        app.tick(&context);
+        assert!(app.finish == Some(Finish::Lock));
+        let session = app.session.as_ref().unwrap();
+        assert_eq!(session.notes.notes[0].body, "unsaved content");
+        assert_eq!(session.error.as_deref(), Some("Synthetic write failure"));
+        assert!(session.dirty());
+
+        app.close_or_lock(&context);
+        assert!(app.session.is_none());
+        assert!(
+            locknote::recover(
+                directory.path().join("vault.locknote").as_path(),
+                "synthetic test passphrase"
+            )?
+            .notes
+            .is_empty()
+        );
+        Ok(())
+    }
+}
